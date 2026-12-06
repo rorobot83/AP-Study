@@ -5,6 +5,7 @@
 // ============================================================
 import 'dotenv/config';
 import express from 'express';
+import Anthropic from '@anthropic-ai/sdk';
 import cors from 'cors';
 import { chat, makeFlashcards, makeQuiz, gradeWriting } from './agent/agent.js';
 import helmet from 'helmet';
@@ -16,6 +17,24 @@ import { aiSwitch, verifiedEmail, rateLimit, dailyLimit, usageFor, checkLength, 
 const app = express();
 app.set('trust proxy', 1); // behind Railway's proxy, so req.ip is the real client
 app.use(helmet());
+
+// One log line per request (no personal data): "POST /api/chat -> 403 (120 ms) reason=email_not_verified".
+// Shows up in Railway's Deploy Logs, so you can see why a request failed.
+app.use((req, res, next) => {
+  if (process.env.NODE_ENV === 'test') return next();
+  const started = Date.now();
+  const json = res.json.bind(res);
+  res.json = (body) => {
+    res.locals.logReason = body?.reason || (res.statusCode >= 400 ? body?.error : undefined);
+    return json(body);
+  };
+  res.on('finish', () => {
+    if (req.path === '/' && req.method === 'GET') return; // skip Railway's health checks
+    const reason = res.locals.logReason ? ` reason=${String(res.locals.logReason).slice(0, 120)}` : '';
+    console.log(`${req.method} ${req.path} -> ${res.statusCode} (${Date.now() - started} ms)${reason}`);
+  });
+  next();
+});
 app.use(express.json({ limit: '200kb' }));
 
 // Only let your own app call this server (set ALLOWED_ORIGIN in .env).
@@ -29,6 +48,17 @@ const route = (fn) => async (req, res) => {
     const data = await fn(req);
     res.json(res.locals.aiRemaining === undefined ? data : { ...data, remaining: res.locals.aiRemaining });
   } catch (err) {
+    // Errors from Anthropic (the AI provider). Students get a plain message; the details go to the logs.
+    if (err instanceof Anthropic.APIError) {
+      console.error(`AI provider error ${err.status ?? ''}: ${err.message}`);
+      const busy = err.status === 429 || err.status === 529 || !err.status || err.status >= 500;
+      return res.status(503).json({
+        error: busy
+          ? 'Coach is busy right now. Wait a minute and try again.'
+          : 'Coach is having trouble right now. Please try again later.',
+        reason: busy ? 'ai_busy' : 'ai_provider',
+      });
+    }
     const status = err.status && err.status < 500 ? err.status : 500;
     if (status === 500) console.error(err);
     res.status(status).json({ error: status === 500 ? 'Something went wrong with the AI. Please try again.' : err.message });
