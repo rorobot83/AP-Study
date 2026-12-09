@@ -7,6 +7,7 @@
 // gradeWriting()   -> scores an SAQ / LEQ / DBQ with the AP rubric
 // ============================================================
 import Anthropic from '@anthropic-ai/sdk';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { getCourse, clampUnit } from './courses.js';
 import { coachPrompt, flashcardPrompt, quizPrompt, gradePrompt, RUBRICS } from './prompts.js';
 import { toolDefinitions, runTool, OUTPUT_SHAPES } from './tools.js';
@@ -25,8 +26,36 @@ export function setClient(c) {
   client = c;
 }
 function getClient() {
-  if (!client) client = new Anthropic();
+  if (!client) {
+    // Retries busy (429/529) answers with backoff. ANTHROPIC_WORKSPACE_ID is only needed for an
+    // API key that isn't tied to a workspace (Console, Settings, Workspaces, copy the ID).
+    const workspace = process.env.ANTHROPIC_WORKSPACE_ID;
+    client = new Anthropic({
+      maxRetries: 3,
+      ...(workspace ? { defaultHeaders: { 'anthropic-workspace-id': workspace } } : {}),
+    });
+  }
   return client;
+}
+
+// ---------- Token tracking ----------
+// Every AI call made inside withUsage() adds its tokens to the tally, so the server can apply the
+// hidden daily token cap. Cache reads are 90% cheaper, so they count as a tenth.
+const usageScope = new AsyncLocalStorage();
+export async function withUsage(fn) {
+  const tally = { tokens: 0 };
+  const result = await usageScope.run(tally, fn);
+  return { result, tokens: tally.tokens };
+}
+async function create(params) {
+  const res = await getClient().messages.create(params);
+  const u = res?.usage || {};
+  const tally = usageScope.getStore();
+  if (tally) {
+    tally.tokens += (u.input_tokens || 0) + (u.output_tokens || 0) + (u.cache_creation_input_tokens || 0)
+      + Math.round((u.cache_read_input_tokens || 0) / 10);
+  }
+  return res;
 }
 
 // ---------- Chat with tools ----------
@@ -36,15 +65,15 @@ export async function chat({ studentId, courseId, messages }) {
   const ctx = { studentId, courseId, course, actions: [] };
   const summary = progressSummary(await store.getProgress(studentId, courseId, course));
 
-  // Keep the last 20 messages so long chats don't get expensive.
-  const convo = cleanMessages(messages).slice(-20);
+  // Keep the last 10 messages: enough to follow the conversation, and later messages don't get pricier.
+  const convo = cleanMessages(messages).slice(-10);
   while (convo.length && convo[0].role !== 'user') convo.shift();
   if (!convo.length || convo[convo.length - 1].role !== 'user') {
     throw httpError(400, 'messages must end with a message from the user');
   }
 
   for (let round = 0; round < MAX_TOOL_ROUNDS; round++) {
-    const res = await getClient().messages.create({
+    const res = await create({
       model: MODEL,
       max_tokens: 1500,
       // The long course notes and rubrics are cached, so repeat calls cost less.
@@ -120,7 +149,7 @@ export async function gradeWriting({ courseId, type, prompt, response, documents
 
 // Ask Claude for data in an exact shape by requiring it to call a "return_..." tool.
 async function structured(prompt, shape, maxTokens, model = MODEL) {
-  const res = await getClient().messages.create({
+  const res = await create({
     model,
     max_tokens: maxTokens,
     tools: [shape],
