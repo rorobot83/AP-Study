@@ -99,19 +99,25 @@ export function fileStore(file = path.join(process.cwd(), 'data', 'students.json
       const r = record(studentId, courseId);
       return progressOf(r, course, r.cards.length);
     },
-    async countAIUse(key, day) {
+    // amount: how many uses this request costs (negative gives uses back after a failed request).
+    async countAIUse(key, day, amount = 1) {
       const u = (db.__usage ||= {});
       for (const k of Object.keys(u)) if (!k.endsWith(`_${day}`)) delete u[k]; // keep only today's counters
-      const student = (u[`${key}_${day}`] || 0) + 1;
-      const total = (u[`_all_${day}`] || 0) + 1;
+      const student = Math.max(0, (u[`${key}_${day}`] || 0) + amount);
+      const total = Math.max(0, (u[`_all_${day}`] || 0) + amount);
       u[`${key}_${day}`] = student;
       u[`_all_${day}`] = total;
       persist();
       return { student, total };
     },
+    async addAITokens(key, day, tokens) {
+      const u = (db.__usage ||= {});
+      u[`tokens:${key}_${day}`] = (u[`tokens:${key}_${day}`] || 0) + tokens;
+      persist();
+    },
     async getAIUse(key, day) {
       const u = db.__usage || {};
-      return { student: u[`${key}_${day}`] || 0, total: u[`_all_${day}`] || 0 };
+      return { student: u[`${key}_${day}`] || 0, total: u[`_all_${day}`] || 0, tokens: u[`tokens:${key}_${day}`] || 0 };
     },
     async setConsent(studentId, consent) {
       (db.__consent ||= {})[studentId] = { ...consent, at: Date.now() };
@@ -192,23 +198,27 @@ export function firestoreStore() {
       const [snap, count] = await Promise.all([ref.get(), ref.collection('cards').count().get()]);
       return progressOf(snap.data(), course, count.data().count);
     },
-    async countAIUse(key, day) {
+    async countAIUse(key, day, amount = 1) {
       const d = await db();
       const mine = d.doc(`usage/${day}_${id(key)}`);
       const all = d.doc(`usage/${day}__all`);
       return d.runTransaction(async (t) => {
         const [a, b] = await Promise.all([t.get(mine), t.get(all)]);
-        const student = (a.data()?.count || 0) + 1;
-        const total = (b.data()?.count || 0) + 1;
-        t.set(mine, { count: student, day });
-        t.set(all, { count: total, day });
+        const student = Math.max(0, (a.data()?.count || 0) + amount);
+        const total = Math.max(0, (b.data()?.count || 0) + amount);
+        t.set(mine, { count: student, day }, { merge: true });
+        t.set(all, { count: total, day }, { merge: true });
         return { student, total };
       });
+    },
+    async addAITokens(key, day, tokens) {
+      const { FieldValue } = await import('firebase-admin/firestore');
+      await (await db()).doc(`usage/${day}_${id(key)}`).set({ tokens: FieldValue.increment(tokens), day }, { merge: true });
     },
     async getAIUse(key, day) {
       const d = await db();
       const [a, b] = await Promise.all([d.doc(`usage/${day}_${id(key)}`).get(), d.doc(`usage/${day}__all`).get()]);
-      return { student: a.data()?.count || 0, total: b.data()?.count || 0 };
+      return { student: a.data()?.count || 0, total: b.data()?.count || 0, tokens: a.data()?.tokens || 0 };
     },
     async setConsent(studentId, consent) {
       await (await db()).doc(`students/${id(studentId)}`).set({ aiConsent: { ...consent, at: Date.now() } }, { merge: true });
