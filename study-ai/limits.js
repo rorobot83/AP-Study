@@ -26,7 +26,21 @@ const num = (value, fallback) => {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 };
 export const dailyAILimit = () => num(process.env.DAILY_AI_LIMIT, 30);
-export const globalDailyAILimit = () => num(process.env.GLOBAL_DAILY_AI_LIMIT, 3000);
+export const globalDailyAILimit = () => num(process.env.GLOBAL_DAILY_AI_LIMIT, 5000);
+// A hidden safety cap on AI tokens per student per day. Normal studying never gets near it;
+// it stops very long chats or pasted walls of text from running up the bill.
+export const dailyTokenLimit = () => num(process.env.DAILY_TOKEN_LIMIT, 150000);
+
+// How many uses each AI request counts as. Bigger jobs cost more to run, so they count more.
+// Keep in sync with AILimits.uses(for:) in the app's StudyAI.swift.
+export const WRITING_USES = { SAQ: 1, DBQ: 3, SYNTHESIS: 3 }; // every other essay type: 2
+export function usesFor(req) {
+  if (req.path === '/api/grade') {
+    const type = String(req.body?.type || '').toUpperCase();
+    return WRITING_USES[type] ?? 2;
+  }
+  return 1; // chat message, AI flashcards, AI quiz
+}
 export const aiEnabled = () => process.env.AI_ENABLED === 'true';
 
 // Today's date, like "2027-03-14", in the app's time zone.
@@ -92,10 +106,17 @@ export async function dailyLimit(req, res, next) {
     if (used.total >= globalDailyAILimit()) {
       return refuse(res, 503, 'Coach is very busy today. Please try again tomorrow. Flashcards, quizzes and games still work.', { reason: 'global_limit' });
     }
+    // Allowed while at least 1 use is left, even if this request counts as more (no stuck last uses).
     if (used.student >= dailyAILimit()) {
       return refuse(res, 429, "You've used today's AI limit. It resets at midnight.", { reason: 'daily_limit', remaining: 0 });
     }
-    const counted = await store.countAIUse(key, day);
+    if ((used.tokens || 0) >= dailyTokenLimit()) {
+      return refuse(res, 429, "You've done a lot with Coach today. Take a break and come back after midnight. Flashcards, quizzes and games still work.", { reason: 'token_limit', remaining: 0 });
+    }
+    const uses = usesFor(req);
+    const counted = await store.countAIUse(key, day, uses);
+    // Remembered so the route can give the uses back if the AI fails, and record the tokens it used.
+    res.locals.aiCharge = { key, day, uses };
     res.locals.aiRemaining = Math.max(0, dailyAILimit() - counted.student);
     next();
   } catch (err) {
