@@ -14,7 +14,7 @@ const { store: testStore } = await import('../store.js');
 // A fake Firebase token checker: "good-alice" and "good-bob" are valid and verified,
 // "good-carol" is valid but hasn't verified her email, anything else is expired.
 setVerifier(async (token) => {
-  const users = { 'good-alice': 'alice', 'good-bob': 'bob', 'good-carol': 'carol' };
+  const users = { 'good-alice': 'alice', 'good-bob': 'bob', 'good-carol': 'carol', 'good-dave': 'dave', 'good-erin': 'erin' };
   if (!users[token]) throw new Error('invalid token');
   return { uid: users[token], email: `${users[token]}@example.com`, emailVerified: token !== 'good-carol' };
 });
@@ -30,6 +30,7 @@ setClient({
       if (forced === 'return_flashcards')
         return toolUse(forced, { cards: [{ term: 'Stamp Act (1765)', definition: 'First direct British tax on colonists.', unit: 3 }] });
       const asked = JSON.stringify(req.messages);
+      if (asked.includes('AIFAIL')) throw Object.assign(new Error('fake AI outage'), { status: 500 });
       if (forced === 'return_quiz')
         return toolUse(forced, { questions: [{ stimulus: '', source: '', question: 'Q?', choices: ['a', 'b', 'c', 'd'], answerIndex: 2, explanation: 'Because.', unit: asked.includes('STRAY') ? 42 : 3 }] });
       if (forced === 'return_grade' && asked.includes('OVERSCORE'))
@@ -215,6 +216,28 @@ try {
   const appCheckOk = await fetch(url + '/api/me', { headers: { Authorization: 'Bearer good-bob', 'X-Firebase-AppCheck': 'real-app' } });
   check('App Check required: real app token is accepted', appCheckOk.status === 200);
   delete process.env.REQUIRE_APP_CHECK;
+
+  // ---------- Weighted uses, refunds, token cap ----------
+  const { today } = await import('../limits.js');
+  const w = signedInAs('good-dave');
+  const essay = 'a response that is long enough to be graded here';
+  check('DBQ grading counts as 3 uses', (await w.grade('DBQ', 'p', essay)).remaining === 27);
+  check('LEQ grading counts as 2 uses', (await w.grade('LEQ', 'p', essay)).remaining === 25);
+  check('SAQ grading counts as 1 use', (await w.grade('SAQ', 'p', essay)).remaining === 24);
+  check('a chat message counts as 1 use', (await w.ask('hi')).remaining === 23);
+  err = await failure(() => w.grade('ESSAY', 'p', essay));
+  check('a refused grading gives its uses back', err?.status === 400 && (await w.usage()).used === 7);
+  err = await failure(() => w.grade('DBQ', 'p', 'AIFAIL ' + essay));
+  check('a failed AI request gives its uses back', err?.status === 500 && (await w.usage()).used === 7);
+  process.env.DAILY_AI_LIMIT = '8';
+  check('the last use can still grade a DBQ', (await w.grade('DBQ', 'p', essay)).remaining === 0);
+  err = await failure(() => w.ask('hi again'));
+  check('then the daily limit applies', err?.status === 429 && err.reason === 'daily_limit');
+  delete process.env.DAILY_AI_LIMIT;
+  const t = signedInAs('good-erin');
+  await testStore.addAITokens('erin', today(), 200000);
+  err = await failure(() => t.ask('hi'));
+  check('hidden token cap: friendly 429', err?.status === 429 && err.reason === 'token_limit' && err.message.includes('midnight'));
 
   const { pruneHits } = await import('../limits.js');
   check('old per-minute entries are cleaned up', pruneHits(Date.now() + 61_000) === 0);
